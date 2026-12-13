@@ -1,0 +1,194 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "可选：自定义 Bundle Identifier（如 com.yourname.cage；留空则使用默认 ID，Sideloadly/AltServer 侧载时会自动重签改写）"
+        required: false
+        default: ""
+        type: string
+      scheme:
+        description: "Xcode Scheme（默认 CageMobile）"
+        required: false
+        default: "CageMobile"
+        type: choice
+        options:
+          - CageMobile
+          - CageMobileBasic
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned iOS IPA (${{ inputs.scheme || 'CageMobile' }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/bindings/go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/bindings/go.sum
+
+      - name: Install UI dependencies and build mobile Web UI
+        run: |
+          npm ci --prefix ui
+          node mobile/build-ui.mjs
+
+      - name: Generate third-party license notices
+        run: bash mobile/scripts/licenses.sh
+
+      - name: Generate iOS Asset Catalog
+        run: |
+          set -euo pipefail
+          assets_dir="mobile/.build/ios/Assets.xcassets"
+          mkdir -p "$assets_dir/CageMark.imageset" \
+                   "$assets_dir/PairDevices.imageset" \
+                   "$assets_dir/AppIcon.appiconset"
+
+          printf '%s\n' '{"info":{"author":"xcode","version":1}}' > "$assets_dir/Contents.json"
+
+          cp ui/src/logo.png "$assets_dir/CageMark.imageset/mark.png"
+          printf '%s\n' '{"images":[{"filename":"mark.png","idiom":"universal"}],"info":{"author":"xcode","version":1}}' \
+            > "$assets_dir/CageMark.imageset/Contents.json"
+
+          cp mobile/assets/pair-devices.png "$assets_dir/PairDevices.imageset/devices.png"
+          printf '%s\n' '{"images":[{"filename":"devices.png","idiom":"universal"}],"info":{"author":"xcode","version":1}}' \
+            > "$assets_dir/PairDevices.imageset/Contents.json"
+
+          cp mobile/ios/AppIcon.json "$assets_dir/AppIcon.appiconset/Contents.json"
+          sips -z 1024 1024 ui/src/logo.png --out "$assets_dir/AppIcon.appiconset/Cage.png" >/dev/null
+
+      - name: Build Go Cagemobile.xcframework (ios/arm64)
+        run: |
+          set -euo pipefail
+          mobile_dir="$PWD/mobile"
+          mkdir -p "$mobile_dir/.build/bin" "$mobile_dir/.build/ios"
+          (
+            cd "$mobile_dir/bindings"
+            go build -o "$mobile_dir/.build/bin/gomobile" golang.org/x/mobile/cmd/gomobile
+            go build -o "$mobile_dir/.build/bin/gobind" golang.org/x/mobile/cmd/gobind
+            PATH="$mobile_dir/.build/bin:$PATH" gomobile bind \
+              -target=ios/arm64 \
+              -iosversion=17.0 \
+              -o "$mobile_dir/.build/ios/Cagemobile.xcframework" \
+              .
+          )
+
+      - name: Build unsigned Release app for iOS device (iphoneos)
+        env:
+          INPUT_SCHEME: ${{ inputs.scheme || 'CageMobile' }}
+          INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          scheme="$INPUT_SCHEME"
+          bundle_id="$INPUT_BUNDLE_ID"
+
+          build_settings=(
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_ENTITLEMENTS=""
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+            DEVELOPMENT_TEAM=""
+            PROVISIONING_PROFILE_SPECIFIER=""
+            SYMROOT="$PWD/mobile/.build/ios/products"
+            OBJROOT="$PWD/mobile/.build/ios/obj"
+          )
+
+          if [[ -n "$bundle_id" ]]; then
+            bundle_id_re='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+            if [[ ! "$bundle_id" =~ $bundle_id_re ]]; then
+              echo "Invalid bundle_id: $bundle_id (expected reverse-DNS identifier such as com.example.cage)" >&2
+              exit 2
+            fi
+            build_settings+=(CAGE_APP_ID="$bundle_id")
+          fi
+
+          xcodebuild \
+            -project mobile/ios/CageMobile.xcodeproj \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            "${build_settings[@]}" \
+            build
+
+      - name: Package unsigned IPA
+        env:
+          INPUT_SCHEME: ${{ inputs.scheme || 'CageMobile' }}
+        run: |
+          set -euo pipefail
+          scheme="$INPUT_SCHEME"
+          version="$(tr -d '\r\n' < VERSION)"
+          app_path="$PWD/mobile/.build/ios/products/Release-iphoneos/${scheme}.app"
+
+          if [[ ! -d "$app_path" ]]; then
+            echo "Expected built app not found at: $app_path" >&2
+            find "$PWD/mobile/.build/ios/products" -maxdepth 3 -ls >&2 || true
+            exit 1
+          fi
+
+          # Strip any residual signing artifacts or provisioning profile for clean sideloading
+          rm -rf "$app_path/_CodeSignature" "$app_path/embedded.mobileprovision"
+
+          # Verify arm64 binary slice for real iOS devices
+          lipo -info "$app_path/$scheme"
+
+          stage_dir="$PWD/mobile/.build/ios/ipa-stage"
+          dist_dir="$PWD/mobile/.build/ios/dist"
+          rm -rf "$stage_dir" "$dist_dir"
+          mkdir -p "$stage_dir/Payload" "$dist_dir"
+
+          ditto "$app_path" "$stage_dir/Payload/${scheme}.app"
+
+          ipa_name="${scheme}-${version}-ios-unsigned.ipa"
+          (
+            cd "$stage_dir"
+            zip -qry "$dist_dir/$ipa_name" Payload
+          )
+          (
+            cd "$dist_dir"
+            shasum -a 256 "$ipa_name" > SHA256SUMS
+          )
+          ls -lh "$dist_dir"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.scheme || 'CageMobile' }}-ios-unsigned-ipa
+          path: |
+            mobile/.build/ios/dist/*.ipa
+            mobile/.build/ios/dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
